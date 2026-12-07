@@ -718,6 +718,16 @@ describe('parser', function () {
         done();
       });
     });*/
+    it('should not backtrack catastrophically on an unterminated marker preceded by many XML tags separated by whitespace', function (done) {
+      const _xml = '{' + '<a> '.repeat(26) + 'x';
+      const _start = Date.now();
+      parser.translate(_xml, { lang : 'fr', translations : { fr : {} } }, function (err, xmlTranslated) {
+        helper.assert(err, null);
+        helper.assert(xmlTranslated, _xml);
+        helper.assert(Date.now() - _start < 500, true);
+        done();
+      });
+    });
   });
 
   describe('findVariables', function () {

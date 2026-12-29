@@ -9,6 +9,7 @@ var file = require('../lib/file');
 var params = require('../lib/params');
 var exec = require('child_process').exec;
 var which = require('which');
+var execFile = require('child_process').execFile;
 var tempPath = path.join(__dirname, 'temp');
 
 var defaultOptions = {
@@ -113,6 +114,98 @@ describe('Converter', function () {
         helper.assert((factories[2].pid           !== factories[0].pid), true);
         helper.assert((factories[2].userCachePath !== factories[0].userCachePath), true);
 
+        done();
+      });
+    });
+  });
+
+  describe('exit', function () {
+    // LibreOffice creates two sockets: the one Carbone asks for, and its own (SingleOfficeIPC)
+    // Only list the sockets of the given process: other LibreOffice may be running
+    function listSockets (pid) {
+      var _inodes = fs.readdirSync(`/proc/${pid}/fd`).map(function (fd) {
+        try {
+          return (/^socket:\[(\d+)\]$/.exec(fs.readlinkSync(`/proc/${pid}/fd/${fd}`)) || [])[1];
+        }
+        catch (errorToIgnore) {
+          return undefined; // closed in the meantime
+        }
+      });
+      var _sockets = fs.readFileSync('/proc/net/unix', 'utf8').split('\n').map(line => line.trim().split(/\s+/))
+        .filter(columns => columns.length > 7 && columns[7].includes('/OSL_PIPE_') && _inodes.includes(columns[6]))
+        .map(columns => columns[7]);
+      return [...new Set(_sockets)];
+    }
+    function startAndListSockets (callback) {
+      converter.init({factories : 1, startFactory : true, tempPath : tempPath}, function (factories) {
+        var _sockets = listSockets(factories[0].pid);
+        assert.equal(_sockets.length, 2);
+        callback(factories[0], _sockets);
+      });
+    }
+    function assertRemoved (sockets) {
+      assert.deepEqual(sockets.filter(name => fs.existsSync(name)), []);
+    }
+
+    before(function (done) {
+      if (process.platform !== 'linux') {
+        return this.skip();
+      }
+      converter.exit(done);
+    });
+    afterEach(function (done) {
+      converter.exit(function () {
+        converter.init(defaultOptions, done);
+      });
+    });
+
+    it('should not leave LibreOffice sockets or user profile', function (done) {
+      startAndListSockets(function (factory, sockets) {
+        converter.exit(function () {
+          assertRemoved(sockets);
+          assert.equal(fs.existsSync(factory.userCachePath), false);
+          done();
+        });
+      });
+    });
+    it('should not leave LibreOffice sockets if Python is already dead', function (done) {
+      startAndListSockets(function (factory, sockets) {
+        factory.pythonThread.kill('SIGKILL');
+        converter.exit(function () {
+          assertRemoved(sockets);
+          done();
+        });
+      });
+    });
+    it('should kill LibreOffice if it does not react to SIGTERM', function (done) {
+      startAndListSockets(function (factory, sockets) {
+        var _officeThread = factory.officeThread;
+        _officeThread.kill('SIGSTOP');
+        converter.exit(function () {
+          assert.equal(_officeThread.signalCode, 'SIGKILL');
+          // LibreOffice could not remove its own socket
+          sockets.filter(name => name.includes('SingleOfficeIPC')).forEach(name => fs.unlinkSync(name));
+          assertRemoved(sockets);
+          done();
+        });
+      });
+    });
+    it('should not leave LibreOffice, sockets or user profile when process.exit is called', function (done) {
+      var _script = `
+        const fs = require('fs');
+        ${listSockets.toString()}
+        const converter = require(${JSON.stringify(path.resolve(__dirname, '../lib/converter'))});
+        converter.init({ factories : 1, startFactory : true, tempPath : ${JSON.stringify(tempPath)} }, function (factories) {
+          fs.writeSync(1, JSON.stringify({ sockets : listSockets(factories[0].pid), pid : factories[0].pid, userCachePath : factories[0].userCachePath }));
+          process.exit();
+        });`;
+      execFile(process.execPath, ['-e', _script], function (err, stdout) {
+        assert.equal(err, null);
+        var _result = JSON.parse(stdout);
+        assert.equal(_result.sockets.length, 2);
+        assertRemoved(_result.sockets);
+        assert.equal(fs.existsSync(_result.userCachePath), false);
+        assert.throws(() => process.kill(_result.pid, 0), { code : 'ESRCH' });
         done();
       });
     });
